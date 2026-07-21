@@ -58,3 +58,9 @@ temp/
 
 # Midnight wallet sync state (per-network serialized wallet state cache)
 .midnight-wallet-state/
+
+# Local identity store (contains voter/registrar secrets)
+.anon-vote-identities.json
+
+# Private-state store (levelPrivateStateProvider) — contains witness secrets
+midnight-level-db/
