@@ -59,7 +59,7 @@ function positionals(): string[] {
   const argv = process.argv.slice(2);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--network') {
+    if (a === '--network' || a === '--contract') {
       i++; // skip its value
       continue;
     }
@@ -156,10 +156,37 @@ async function ensureDust(ctx: WalletContext): Promise<void> {
   console.log('  DUST ready.');
 }
 
+/**
+ * Contracts this repo has published, so a fresh clone can inspect them.
+ *
+ * The deployment record written by `deploy` lives in `.midnight-state.json`,
+ * which is gitignored (it also holds the wallet seed). Without this fallback,
+ * cloning the repo and running `status` would report "nothing deployed" even
+ * though the README advertises an address.
+ */
+const KNOWN_DEPLOYMENTS: Partial<Record<NetworkId, string>> = {
+  preprod: '6ad8e4e2b3b8985d4b70c44230d011f47cccd3e8be63aa23371590c37122428b',
+};
+
+/** `--contract <address>` beats local state, which beats the published default. */
 function requireDeployment(network: NetworkId): string {
-  const deployment = getDeployment(network);
-  if (!deployment) die(`No contract deployed on ${network}. Run: npm run cli -- deploy`);
-  return deployment.address;
+  const argv = process.argv.slice(2);
+  const flagIndex = argv.indexOf('--contract');
+  if (flagIndex !== -1) {
+    const address = argv[flagIndex + 1];
+    if (!address) die('--contract needs an address');
+    return address;
+  }
+
+  const address = getDeployment(network)?.address ?? KNOWN_DEPLOYMENTS[network];
+  if (!address) {
+    die(
+      `No contract deployed on ${network}.\n` +
+        '  Deploy one:        npm run cli -- deploy\n' +
+        '  Or inspect one:    npm run cli -- status --contract <address>',
+    );
+  }
+  return address;
 }
 
 /** Read public state straight from the indexer — no wallet, no proof server. */
@@ -206,6 +233,10 @@ Usage: npm run cli -- <command> [args] [--network preprod]
     address                      show this wallet's address and the faucet
     status                       phase, roll size, proposals, spent ballots
     tally <label>                tallies for one proposal
+
+  Any read command accepts --contract <address> to inspect a different
+  deployment. Without it, reads use the address in .midnight-state.json,
+  falling back to the contract this repo published on preprod.
     identity list                local identities
 
   Identities (local only)
