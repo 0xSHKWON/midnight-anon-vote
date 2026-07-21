@@ -1,188 +1,153 @@
-# midnight-anon-vote
+# anon-vote
 
-A Midnight Network smart contract scaffolded with create-mn-app.
+Anonymous membership voting for the [Midnight Network](https://midnight.network), written in Compact.
+
+> [!NOTE]
+> This project is built on the Midnight Network.
+
+A registrar publishes a roll of eligible voters as blinded *commitments*. Each voter can then cast exactly one ballot per proposal while proving — in zero knowledge — that they are on the roll, without revealing which member they are, and without their ballots on different proposals being linkable to each other.
+
+The tally stays publicly auditable. The voters do not.
 
 ## Quick start
 
-Requirements: Node 22, Docker (with Compose v2), and the Compact compiler at the version pinned in `.compact-version` at the create-mn-app repo root (the version this project was scaffolded against).
+Requires Node 22+ and the [Compact CLI](https://docs.midnight.network) (`compact`, tested on compiler 0.31.1).
 
 ```bash
 npm install
-npm run setup
-npm run test:e2e
+npm test      # 20 behavioural tests — compiles the contract first
+npm run demo  # a narrated end-to-end election
 ```
 
-`npm run setup` runs end-to-end with no prompts:
+No Docker, no devnet, no wallet funding: the tests and demo execute the compiled circuits in-process against the real Impact runtime, so every assert, ledger write, Merkle proof and nullifier check is the same code path that would run on-chain. Only PLONK proof generation is skipped.
 
-1. `docker compose up -d --wait` — starts a local Midnight devnet (node, indexer, proof-server) and blocks until all three pass their healthchecks.
-2. `npm run compile` — compiles `contracts/hello-world.compact` to `contracts/managed/hello-world/`.
-3. `npm run deploy` — derives the genesis-seed wallet (NIGHT pre-minted), registers UTXOs for DUST generation, deploys the contract, writes `.midnight-state.json`.
-
-`npm run test:e2e` reconnects to the deployed contract and reads its ledger state. Exits 0 if the contract is live and indexable.
-
-## Local devnet
-
-The project ships its own devnet via `docker-compose.yml`:
-
-| Service        | Port | Purpose                                         |
-| -------------- | ---- | ----------------------------------------------- |
-| `node`         | 9944 | Midnight node, `dev` chain preset               |
-| `indexer`      | 8088 | GraphQL indexer for chain state                 |
-| `proof-server` | 6300 | Generates ZK proofs for contract transactions   |
-
-State lives in container-managed volumes. Tear everything down with:
+To build the full ZK proving/verifying keys (needed for actual deployment):
 
 ```bash
-docker compose down -v
+npm run compile   # writes contracts/managed/anon-vote/keys/
 ```
 
-That removes all containers, networks, and volumes. The next `npm run setup` starts from a clean slate.
+## What the demo shows
 
-## ⚠️ LOCAL DEVNET ONLY
+```
+── Enrolling voters
+  + alice → blinded leaf bd12d00479327df5…
+  + bob → blinded leaf ea8091dbb0b1c584…
+  + carol → blinded leaf 9ab2182f3342ebee…
+  roll size: 3
+  ✓ mallory enrols herself — rejected: failed assert: Caller is not the registrar
 
-The deploy script uses a well-known genesis seed (`0000…0001`) so the
-pre-minted NIGHT in the `dev` chain preset is immediately available. **Do
-not use this seed against Preprod, mainnet, or any environment that
-handles real value** — anyone running this devnet has full access to
-funds at this seed.
+── Voting on "increase-the-budget"
+  tally: {"yes":2,"no":1,"abstain":0}
+  ✓ alice votes a second time on the same proposal — rejected: failed assert: Already voted on this proposal
+  ✓ mallory votes without being on the roll — rejected: This voter is not on the roll
 
-## Networks
-
-This DApp supports three networks:
-
-| Network | When to use | Default? |
-|---|---|---|
-| `undeployed` | Local devnet bundled in `docker-compose.yml`. Genesis seed is hardcoded; no funding needed. | yes |
-| `preview` | Public preview testnet. Faucet at `https://midnight-tmnight-preview.nethermind.dev`. |  |
-| `preprod` | Public preprod testnet. Faucet at `https://midnight-tmnight-preprod.nethermind.dev`. |  |
-
-The active network is **sticky**: whichever network you last interacted
-with stays active until you switch. Any command run with `--network <name>`
-also sets that network active for subsequent commands. The default on a
-fresh project is `undeployed` (local devnet).
-
-```sh
-npm run setup -- --network preview   # runs on preview AND makes it active
-npm run cli                          # still uses preview
-npm run check-balance                # still uses preview
+── The same voters vote again on a *different* proposal
+  tally: {"yes":0,"no":1,"abstain":1}
+  (nullifiers are scoped per proposal, so this is allowed)
 ```
 
-You can also switch without running anything else:
+## How it works
 
-```sh
-npm run network preview         # active network is now preview
-npm run network                 # prints current active network
-npm run network undeployed      # switch back to local devnet
+### The roll is a Merkle tree of blinded commitments
+
+A voter generates a secret and a blinding factor locally, derives
+
+```
+leaf = persistentCommit([pad(32,"anonvote:roll:v1"), secret], blinding)
 ```
 
-### How wallets work across networks
+and hands the registrar only that leaf. The registrar inserts it into a `HistoricMerkleTree<12, Bytes<32>>` — up to 4096 voters.
 
-- `undeployed` uses a hardcoded genesis seed. Local devnet pre-funds it.
-- `preview` and `preprod` generate a fresh seed on first use and store it
-  in `.midnight-state.json` (gitignored). The seed survives switching
-  networks — switch back later and your funded wallet returns.
-- **Back up your seed** if you fund a public-network wallet you care
-  about. Open `.midnight-state.json` and copy the relevant
-  `wallets.<network>.seed` value to a safe place.
+Blinding matters. If the leaf were a bare hash of the secret, a registrar who already knows every candidate identity could hash each one and match it against the tree. With a per-voter blinding factor they cannot, even holding the full candidate list.
 
-### Funding a public-network wallet
+`Historic` matters too: the root changes on every insertion, and the historic variant keeps accepting proofs built against earlier roots, so a path obtained before a later registration stays valid.
 
-On the first run with `--network preview` (or `preprod`):
+### Voting proves membership without revealing the member
 
-1. `setup` will print your wallet address and the faucet URL.
-2. Open the faucet URL, paste the address, request tNIGHT.
-3. `setup` polls the wallet balance every 10 s and continues automatically
-   once funds arrive.
-4. The default poll budget is 10 minutes. Override with
-   `MIDNIGHT_FAUCET_TIMEOUT_MS=1800000` (30 min) for unattended runs.
+`castBallot` recomputes the voter's commitment in-circuit, asks a witness for the Merkle authentication path, recomputes the root, and checks it against the tree:
 
-If the faucet is slow or the script times out, your seed is preserved.
-Re-run `npm run setup -- --network preview` once the funds land.
+```compact
+const path = rollPath(commitment);
+assert(
+  roll.checkRoot(disclose(merkleTreePathRoot<12, Bytes<32>>(path))),
+  "Not on the voter roll"
+);
+```
 
-### Environment overrides
+Only the digest is disclosed. The leaf and the path stay inside the proof, so an observer learns that *a* member voted, never *which*.
 
-These env vars override the active network's config (no per-network
-suffix — they apply to whichever network is active for the run):
+### Nullifiers are scoped per proposal
 
-| Variable | Effect |
+```
+nullifier = persistentHash([pad(32,"anonvote:ballot:v1"), proposalId, secret])
+```
+
+Binding the proposal id into the derivation is what makes this a voting system rather than a one-shot ticket:
+
+- the same voter cannot vote twice on one proposal — the nullifier is already in `spentBallots`;
+- the same voter *can* vote on every other proposal — each yields a different nullifier;
+- and because the nullifier for proposal A and the nullifier for proposal B are unrelated hashes, nobody can tell that the two ballots came from the same person.
+
+The commitment domain (`anonvote:roll:v1`) and the ballot domain (`anonvote:ballot:v1`) are deliberately different. Sharing a domain separator would let an observer correlate roll leaves with spent nullifiers and unmask the electorate.
+
+### The registrar proves a secret, it does not claim an identity
+
+`registrar` on the ledger is `persistentHash([pad(32,"anonvote:registrar:v1"), secret])`. Registrar-only circuits re-derive that hash from a witness and compare:
+
+```compact
+circuit assertRegistrar(): [] {
+  const provided = registrarKey(registrarSecret());
+  assert(disclose(provided == registrar), "Caller is not the registrar");
+}
+```
+
+This avoids the `ownPublicKey()`-for-authorization anti-pattern, where a caller-supplied identity is trusted for access control. Here the caller must actually possess the preimage; the secret itself never touches the ledger.
+
+## Privacy boundaries
+
+Being explicit about what this does *not* hide:
+
+| Visible on-chain | Hidden |
 |---|---|
-| `MIDNIGHT_WALLET_SEED` | Use this seed instead of generating/persisting one. Useful for CI with a pre-funded wallet. |
-| `MIDNIGHT_INDEXER_URL` | Override the indexer GraphQL URL. |
-| `MIDNIGHT_INDEXER_WS_URL` | Override the indexer WS URL. |
-| `MIDNIGHT_NODE_URL` | Override the node RPC URL. |
-| `MIDNIGHT_FAUCET_URL` | Override the faucet URL printed during setup. |
-| `MIDNIGHT_PROOF_SERVER_URL` | Override the proof server URL — set to a public proof server (e.g. `https://lace-proof-pub.preview.midnight.network`) to skip running one locally. |
-| `MIDNIGHT_FAUCET_TIMEOUT_MS` | Faucet poll budget in milliseconds (default 600000 = 10 min). |
+| The number of enrolled voters (`rollSize`) | Who they are |
+| That a ballot was cast, and when | Who cast it |
+| Each ballot's `choice`, and the running tallies | Which voter chose what |
+| Each spent nullifier | Which roll leaf it came from, and which nullifiers share a voter |
 
-By default all networks use the **local** proof server. Public proof
-servers exist (see the env override above) but the local default keeps
-your witness data on your machine and avoids depending on a remote
-service for the deploy hot path.
+**Why `choice` is public.** It is a circuit parameter, so the compiler treats it as a private input and refuses to let it steer a ledger write implicitly — `castBallot` has to `disclose()` it. That disclosure is deliberate. Hiding the choice would be theatre: `Counter` increments are visible on-chain, so *which* tally moved would leak the choice regardless. Anonymity here protects **who voted**, not how the aggregate is trending, which is the right trade-off for an auditable election.
 
-### Switching back to local devnet
+**Anonymity set.** Privacy is bounded by the size of the roll. With three voters enrolled, timing alone narrows things considerably. Real deployments need a meaningfully large electorate.
 
-```sh
-npm run network undeployed     # or: npm run setup -- --network undeployed
-```
+**Correlation.** Registration order is public and nullifier timing is public. If members register and vote in the same order, the two sequences correlate. Decoupling those orders is a deployment concern, not something the contract can enforce.
 
-Your preview/preprod wallet seeds and deploy addresses stay in
-`.midnight-state.json`. Switch back later, and they're still there.
-
-### Wallet sync cache
-
-After each `deploy`, `cli`, or `check-balance` run, the scripts serialize the
-wallet's synced state to `.midnight-wallet-state/<network>/` (gitignored).
-The next run on the same network restores from that snapshot and only catches
-up to the latest block instead of replaying from genesis — meaningful on
-`preview` / `preprod` where a from-seed sync takes minutes.
-
-If the cache is stale or corrupt (e.g. after an SDK upgrade with an
-incompatible state format) the wallet falls back to a fresh from-seed sync
-with a one-line warning. `npm run clean` removes the cache along with other
-generated state.
-
-## Available scripts
-
-| Script                  | Description                                                    |
-| ----------------------- | -------------------------------------------------------------- |
-| `npm run setup`         | One-shot: start devnet, compile, deploy.                       |
-| `npm run compile`       | Compile the Compact contract.                                  |
-| `npm run deploy`        | Deploy the compiled contract (requires devnet up + compiled).  |
-| `npm run cli`           | Interactive CLI to call circuits on the deployed contract.     |
-| `npm run check-balance` | Print the genesis-seed wallet's NIGHT and DUST balances.       |
-| `npm run test:e2e`      | Smoke + read-back check against the deployed contract.         |
-| `npm run clean`         | Remove `contracts/managed/`, `.midnight-state.json`, and `.midnight-wallet-state/`. |
-| `npm run proof-server:start` / `:stop` | Compose lifecycle for just the proof-server service. |
-
-## Project structure
+## Layout
 
 ```
-midnight-anon-vote/
-├── contracts/
-│   └── hello-world.compact     # Compact source
-├── scripts/
-│   └── e2e-check.ts            # smoke + read-back
-├── src/
-│   ├── network.ts              # network selection + state file management
-│   ├── wallet.ts               # wallet construction + sync-state cache
-│   ├── setup.ts                # orchestrator for `npm run setup`
-│   ├── deploy.ts               # deploy the contract
-│   ├── cli.ts                  # interact with deployed contract
-│   └── check-balance.ts        # NIGHT / DUST balance
-├── docker-compose.yml          # node + indexer + proof-server
-├── .midnight-state.json        # written by deploy (gitignored)
-├── .midnight-wallet-state/     # serialized sync state per network (gitignored)
-├── package.json
-└── tsconfig.json
+contracts/anon-vote.compact   the contract
+src/witnesses.ts              witness implementations + off-chain derivations
+src/simulator.ts              CircuitContext plumbing, so tests read as actions
+src/anon-vote.test.ts         20 behavioural tests
+src/demo.ts                   narrated end-to-end election
+docker-compose.yml            local devnet, for extending this to on-chain deploy
 ```
 
-## Compact compiler version
+`src/witnesses.ts` mirrors the in-circuit derivations in TypeScript. Those two definitions must agree byte-for-byte, and the test suite pins that: `the on-chain nullifier matches the off-chain derivation` and `a non-registrar cannot enrol anyone` both fail the moment a domain string or field order drifts on either side.
 
-`.compact-version` at the create-mn-app repo root pinned the compiler
-version this project was scaffolded against. To upgrade your local
-compiler to that version:
+## Contract API
 
-```bash
-compact update <version>
-compact use <version>
-```
+| Circuit | Caller | Effect |
+|---|---|---|
+| `addVoter(commitment)` | registrar | Insert a blinded leaf into the roll. Registration phase only. |
+| `openProposal(proposalId)` | registrar | Create a proposal and zero its three tallies. |
+| `openVoting()` | registrar | Close the roll, open the ballot. |
+| `closeVoting()` | registrar | Close the ballot. |
+| `castBallot(proposalId, choice)` | any enrolled voter | Prove membership, burn a proposal-scoped nullifier, increment a tally. |
+
+## Status
+
+The contract compiles with Compact 0.31.1 and generates prover/verifier keys for all five circuits. The test suite and demo run the circuits in-process. On-chain deployment is not wired up in this repo — `docker-compose.yml` provides the local devnet if you want to add it.
+
+## License
+
+MIT

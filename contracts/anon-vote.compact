@@ -1,0 +1,204 @@
+// anon-vote.compact
+//
+// Anonymous membership voting for the Midnight Network.
+//
+// A registrar publishes a roll of eligible voters as *commitments*. Each voter
+// can then cast exactly one ballot per proposal while proving — in zero
+// knowledge — that they are on the roll, without revealing which member they
+// are and without their ballots across different proposals being linkable to
+// one another.
+//
+// Privacy properties
+//   - The voter roll stores commitments, never identities. Even a registrar who
+//     knows every candidate identity cannot verify a guess against a leaf,
+//     because each commitment is blinded with per-voter randomness.
+//   - Casting a ballot proves roll membership via a ZK Merkle path. Observers
+//     see that *a* member voted, never *which* member.
+//   - The nullifier is bound to (secret, proposalId) under a domain separator
+//     distinct from the commitment domain, so:
+//       * the same member cannot vote twice on one proposal, and
+//       * that member's ballots on two different proposals are unlinkable.
+//
+// Deliberate transparency (see README "Privacy boundaries")
+//   - Per-ballot `choice` is a public circuit input, so the running tally is
+//     publicly auditable. Hiding the choice would be defeated anyway: Counter
+//     increments are visible on-chain, so a private choice would leak through
+//     which tally moved. Anonymity here protects *who voted*, not *how the
+//     aggregate is trending* — which is the correct trade-off for an auditable
+//     election.
+
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export enum Choice { yes, no, abstain }
+
+export enum Phase { registration, voting, closed }
+
+// ── Ledger state ──────────────────────────────────────────────────────────────
+
+// Hash of the registrar's secret. Fixed at deploy time; the registrar proves
+// knowledge of the preimage rather than relying on a caller-supplied identity.
+export sealed ledger registrar: Bytes<32>;
+
+export ledger phase: Phase;
+
+// Roll of eligible voters, stored as blinded commitments.
+// Historic so a path obtained before a later registration stays valid.
+// Depth 12 => up to 4096 voters.
+export ledger roll: HistoricMerkleTree<12, Bytes<32>>;
+export ledger rollSize: Counter;
+
+// Open proposals and their public tallies.
+export ledger proposals: Set<Bytes<32>>;
+export ledger yesTally: Map<Bytes<32>, Counter>;
+export ledger noTally: Map<Bytes<32>, Counter>;
+export ledger abstainTally: Map<Bytes<32>, Counter>;
+
+// One nullifier per (voter, proposal) pair. Public, but unlinkable to the roll.
+export ledger spentBallots: Set<Bytes<32>>;
+
+// ── Witnesses (private, never leave the voter's machine) ──────────────────────
+
+// The voter's long-lived secret.
+witness voterSecret(): Bytes<32>;
+
+// Per-voter blinding factor for the roll commitment.
+witness voterBlinding(): Bytes<32>;
+
+// Merkle authentication path for this voter's commitment.
+witness rollPath(commitment: Bytes<32>): MerkleTreePath<12, Bytes<32>>;
+
+// The registrar's secret; only the registrar can produce the matching preimage.
+witness registrarSecret(): Bytes<32>;
+
+// ── Domain-separated derivations ──────────────────────────────────────────────
+// Each derivation uses a distinct domain string. Sharing a domain between the
+// commitment and the nullifier would let an observer correlate the two and
+// unmask voters.
+
+circuit rollCommitment(secret: Bytes<32>, blinding: Bytes<32>): Bytes<32> {
+  return persistentCommit<Vector<2, Bytes<32>>>(
+    [pad(32, "anonvote:roll:v1"), secret],
+    blinding
+  );
+}
+
+circuit ballotNullifier(secret: Bytes<32>, proposalId: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([
+    pad(32, "anonvote:ballot:v1"),
+    proposalId,
+    secret
+  ]);
+}
+
+circuit registrarKey(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "anonvote:registrar:v1"),
+    secret
+  ]);
+}
+
+// ── Constructor ───────────────────────────────────────────────────────────────
+
+// `registrarKey` is the *hash* of the registrar's secret, computed off-chain.
+// Storing the hash rather than the secret keeps the secret off the ledger.
+constructor(registrarPk: Bytes<32>) {
+  registrar = disclose(registrarPk);
+  phase = Phase.registration;
+}
+
+// ── Registrar-only helpers ────────────────────────────────────────────────────
+
+circuit assertRegistrar(): [] {
+  const provided = registrarKey(registrarSecret());
+  assert(disclose(provided == registrar), "Caller is not the registrar");
+}
+
+// Add a voter's commitment to the roll. The voter computes the commitment
+// off-chain and hands only that value to the registrar, so the registrar never
+// learns the voter's secret.
+export circuit addVoter(commitment: Bytes<32>): [] {
+  assertRegistrar();
+  assert(phase == Phase.registration, "Roll is closed");
+  roll.insert(disclose(commitment));
+  rollSize.increment(1);
+}
+
+export circuit openProposal(proposalId: Bytes<32>): [] {
+  assertRegistrar();
+  const pid = disclose(proposalId);
+  assert(!proposals.member(pid), "Proposal already exists");
+  proposals.insert(pid);
+  yesTally.insert(pid, default<Counter>);
+  noTally.insert(pid, default<Counter>);
+  abstainTally.insert(pid, default<Counter>);
+}
+
+export circuit openVoting(): [] {
+  assertRegistrar();
+  assert(phase == Phase.registration, "Voting already started");
+  phase = Phase.voting;
+}
+
+export circuit closeVoting(): [] {
+  assertRegistrar();
+  assert(phase == Phase.voting, "Voting is not open");
+  phase = Phase.closed;
+}
+
+// ── The core circuit ──────────────────────────────────────────────────────────
+
+// Cast one anonymous ballot. Proves roll membership in zero knowledge, then
+// burns a proposal-scoped nullifier so the same voter cannot vote twice.
+export circuit castBallot(proposalId: Bytes<32>, choice: Choice): [] {
+  assert(phase == Phase.voting, "Voting is not open");
+
+  const pid = disclose(proposalId);
+  assert(proposals.member(pid), "Unknown proposal");
+
+  const secret = voterSecret();
+  const blinding = voterBlinding();
+
+  // Re-derive the commitment so we can locate it in the roll.
+  const commitment = rollCommitment(secret, blinding);
+
+  // Anonymous membership proof: recompute the root from the witness-supplied
+  // path and check it against the tree's (historic) roots. Only the digest is
+  // disclosed — never the leaf, never the path.
+  const path = rollPath(commitment);
+  assert(
+    roll.checkRoot(disclose(merkleTreePathRoot<12, Bytes<32>>(path))),
+    "Not on the voter roll"
+  );
+
+  // Proposal-scoped nullifier: unique per (voter, proposal).
+  const nullifier = ballotNullifier(secret, pid);
+  assert(
+    disclose(!spentBallots.member(disclose(nullifier))),
+    "Already voted on this proposal"
+  );
+  spentBallots.insert(disclose(nullifier));
+
+  // Public tally.
+  //
+  // Circuit parameters are private inputs by default, so `choice` is
+  // witness-tainted and the compiler refuses to let it steer a ledger write
+  // implicitly. We disclose it deliberately: the tally is meant to be publicly
+  // auditable, and withholding the disclosure would be theatre anyway, since
+  // which Counter moved is visible on-chain regardless.
+  //
+  // Compact has no `else if`, so the branches are nested.
+  const publicChoice = disclose(choice);
+  if (publicChoice == Choice.yes) {
+    yesTally.lookup(pid).increment(1);
+  } else {
+    if (publicChoice == Choice.no) {
+      noTally.lookup(pid).increment(1);
+    } else {
+      abstainTally.lookup(pid).increment(1);
+    }
+  }
+}

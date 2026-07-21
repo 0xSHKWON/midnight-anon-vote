@@ -72,8 +72,9 @@ services:
     # because CMD-SHELL invokes /bin/sh directly and the probe uses the
     # shell-builtin /dev/tcp redirect (verified on 8.1.0, 2026-07-15) — so
     # `docker compose up -d --wait` now gates on the proof-server actually
-    # listening. The deploy script additionally polls it from the host side
-    # before submitting transactions (see waitForProofServer in src/deploy.ts).
+    # listening. Nothing in this repo needs the proof server yet — the test
+    # suite runs the circuits in-process — but it is here for anyone extending
+    # anon-vote with real on-chain deployment.
     # Pinned to 8.1.0 (matches the ledger-v8 8.1.0 that Midnight.js 4.1.1
     # pins client-side). Never bump downward into the 7.x line: proof-server
     # 7.x (all patches tested: 7.0.0 through 7.0.3) hangs in proof generation
